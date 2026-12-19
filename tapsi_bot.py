@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 import asyncio
 import csv
+import gzip
 import html
 import io
 import json
+import secrets
+import zipfile
 import logging
 import os
 import re
@@ -21,9 +24,9 @@ from datetime import datetime
 
 import redis
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -66,6 +69,15 @@ BACKUP_CONFIG_KEY = "tapsi:settings:backup"
 LAST_BATCH_PREFIX = "tapsi:last_batch:"
 
 BACKUP_CHANNEL_ID = (os.getenv("BACKUP_CHANNEL_ID") or "").strip()
+PUBLIC_BASE_URL = (
+    os.getenv("RENDER_EXTERNAL_URL")
+    or os.getenv("RAILWAY_STATIC_URL")
+    or os.getenv("PUBLIC_BASE_URL")
+    or ""
+).strip().rstrip("/")
+if PUBLIC_BASE_URL and not PUBLIC_BASE_URL.startswith(("http://", "https://")):
+    PUBLIC_BASE_URL = "https://" + PUBLIC_BASE_URL
+RESTORE_TOKENS = {}  # token -> expire_ts
 try:
     BACKUP_INTERVAL_HOURS = max(1.0, float(os.getenv("BACKUP_INTERVAL_HOURS") or 6))
 except ValueError:
@@ -339,23 +351,51 @@ def get_partner_record(partner_code: str):
         return None, None
 
 
+def _chunked_mget(db, keys: list, chunk_size: int = 100) -> list:
+    values = []
+    for i in range(0, len(keys), chunk_size):
+        chunk = keys[i : i + chunk_size]
+        try:
+            vals = db.mget(chunk)
+            values.extend(vals)
+        except Exception as e:
+            logger.warning(f"mget chunk failed ({len(chunk)} keys), falling back to get(): {e}")
+            for k in chunk:
+                try:
+                    values.append(db.get(k))
+                except Exception:
+                    values.append(None)
+    return values
+
+
+def _safe_parse_json_dict(raw):
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, str):
+            obj = json.loads(obj)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
 def fetch_all_partners() -> list:
     db = get_redis()
     if not db:
         return []
-    keys = db.keys(f"{PARTNER_PREFIX}*")
+    try:
+        keys = list(db.scan_iter(match=f"{PARTNER_PREFIX}*", count=200))
+    except Exception as e:
+        logger.error(f"Error scanning partners: {e}")
+        return []
     if not keys:
         return []
     partners = []
-    try:
-        for raw in db.mget(keys):
-            if raw:
-                try:
-                    partners.append(json.loads(raw))
-                except Exception:
-                    pass
-    except Exception as e:
-        logger.error(f"Error fetching partners: {e}")
+    for raw in _chunked_mget(db, keys, chunk_size=100):
+        obj = _safe_parse_json_dict(raw)
+        if obj is not None:
+            partners.append(obj)
     partners.sort(key=lambda x: x.get("created_at", ""), reverse=True)
     return partners
 
@@ -461,22 +501,19 @@ def fetch_all_tapsi_records() -> list:
     db = get_redis()
     if not db:
         return []
-    keys = db.keys(f"{REDIS_PREFIX}*")
+    try:
+        keys = list(db.scan_iter(match=f"{REDIS_PREFIX}*", count=200))
+    except Exception as e:
+        logger.error(f"Error scanning tapsi records: {e}")
+        return []
     if not keys:
         return []
 
     records = []
-    try:
-        raw_values = db.mget(keys)
-        for raw in raw_values:
-            if not raw:
-                continue
-            try:
-                records.append(json.loads(raw))
-            except Exception:
-                continue
-    except Exception as e:
-        logger.error(f"Error fetching tapsi records: {e}")
+    for raw in _chunked_mget(db, keys, chunk_size=100):
+        obj = _safe_parse_json_dict(raw)
+        if obj is not None:
+            records.append(obj)
 
     records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
     return records
@@ -1577,6 +1614,30 @@ def export_redis_backup_dict() -> dict:
     return backup_data
 
 
+def extract_json_text_from_bytes(raw_bytes: bytes, filename: str = "") -> str:
+    """استخراج متن JSON از فایل‌های .json، .zip یا .gz."""
+    fname = (filename or "").lower()
+    if fname.endswith(".zip") or raw_bytes[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            json_names = [n for n in zf.namelist() if n.lower().endswith(".json") and not n.startswith("__MACOSX")]
+            if not json_names:
+                raise ValueError("هیچ فایل .json داخل آرشیو ZIP یافت نشد.")
+            return zf.read(json_names[0]).decode("utf-8", errors="ignore")
+    if fname.endswith(".gz") or raw_bytes[:2] == b"\x1f\x8b":
+        return gzip.decompress(raw_bytes).decode("utf-8", errors="ignore")
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def create_restore_token(ttl_seconds: int = 1800) -> str:
+    now = time.time()
+    for tk in list(RESTORE_TOKENS.keys()):
+        if RESTORE_TOKENS[tk] < now:
+            RESTORE_TOKENS.pop(tk, None)
+    token = secrets.token_urlsafe(24)
+    RESTORE_TOKENS[token] = now + ttl_seconds
+    return token
+
+
 def restore_redis_backup_from_json(raw_text: str) -> dict:
     """بازیابی بکاپ JSON به ردیس (پشتیبانی از فرمت دامپ ردیس و فرمت لیست لایسنس‌ها)."""
     db = get_redis()
@@ -1670,9 +1731,16 @@ async def send_redis_backup_to_chat(bot: Bot, target_chat_id, reason: str = "ب�
     lic_count = sum(1 for k in backup_dict if k.startswith(REDIS_PREFIX))
     partner_count = sum(1 for k in backup_dict if k.startswith(PARTNER_PREFIX))
 
-    payload = json.dumps(backup_dict, ensure_ascii=False, indent=2).encode("utf-8")
-    doc = io.BytesIO(payload)
-    doc.name = f"tapsi_redis_backup_{file_tag}.json"
+    payload = json.dumps(backup_dict, ensure_ascii=False).encode("utf-8")
+    if len(payload) > 15 * 1024 * 1024:
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr(f"tapsi_redis_backup_{file_tag}.json", payload)
+        doc = io.BytesIO(zbuf.getvalue())
+        doc.name = f"tapsi_redis_backup_{file_tag}.zip"
+    else:
+        doc = io.BytesIO(payload)
+        doc.name = f"tapsi_redis_backup_{file_tag}.json"
 
     caption = (
         "📦 <b>بکاپ کامل دیتابیس تپسی (Redis)</b>\n"
@@ -1752,7 +1820,10 @@ def kb_backup_menu(cfg: dict) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("📢 تنظیم آیدی کانال", callback_data="tapsi_backup_set_channel_prompt"),
-            InlineKeyboardButton("📥 بازیابی فایل بکاپ (JSON)", callback_data="tapsi_restore_prompt"),
+            InlineKeyboardButton("📥 بازیابی بکاپ (JSON/ZIP)", callback_data="tapsi_restore_prompt"),
+        ],
+        [
+            InlineKeyboardButton("🌐 لینک آپلود فایل حجیم (+20MB)", callback_data="tapsi_restore_web_link"),
         ],
         [
             InlineKeyboardButton("⏱ -1 ساعت", callback_data="tapsi_backup_interval_down"),
@@ -2699,6 +2770,30 @@ async def set_backup_channel_cmd(update: Update, context: ContextTypes.DEFAULT_T
     )
 
 
+async def restore_link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ساخت لینک امن وب برای آپلود و بازیابی فایل‌های بکاپ حجیم بالای ۲۰ مگابایت."""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    token = create_restore_token(1800)
+    if PUBLIC_BASE_URL:
+        url = f"{PUBLIC_BASE_URL}/restore?token={token}"
+        msg = (
+            "🌐 <b>لینک امن بازیابی فایل حجیم (بدون محدودیت ۲۰ مگابایت تلگرام)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🔗 <a href=\"{esc(url)}\">باز کردن صفحه آپلود بکاپ</a>\n"
+            f"<code>{esc(url)}</code>\n\n"
+            "⏱ اعتبار لینک: <b>۳۰ دقیقه</b>\n"
+            "📦 فرمت‌های مجاز: <code>.json</code>، <code>.zip</code>، <code>.gz</code>"
+        )
+    else:
+        msg = (
+            "🌐 <b>توکن امن بازیابی فایل حجیم ساخته شد:</b>\n\n"
+            f"🔑 مسیر صفحه: <code>/restore?token={esc(token)}</code>\n\n"
+            "💡 آدرس سرویس خود در Render/Railway را ابتدای این مسیر قرار دهید و در مرورگر باز کنید."
+        )
+    await safe_reply_html(update.effective_message, msg)
+
+
 # ======================== هندلرهای دریافت متن و فایل (لیست لایسنس یا لیست پروکسی) ========================
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
@@ -2774,7 +2869,7 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
     state = context.user_data.get("awaiting_input")
     if not state:
         fname = (doc.file_name or "").lower()
-        if fname.endswith(".json"):
+        if fname.endswith((".json", ".zip", ".gz")):
             state = "restore_backup"
         elif "proxy" in fname or "proxies" in fname:
             state = "proxy_set"
@@ -2788,9 +2883,31 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
         tg_file = await doc.get_file()
         bio = io.BytesIO()
         await tg_file.download_to_memory(bio)
-        raw_text = bio.getvalue().decode("utf-8", errors="ignore")
+        raw_bytes = bio.getvalue()
+        if state == "restore_backup":
+            raw_text = extract_json_text_from_bytes(raw_bytes, doc.file_name or "")
+        else:
+            raw_text = raw_bytes.decode("utf-8", errors="ignore")
     except Exception as e:
-        await safe_reply_html(update.effective_message, f"❌ خطا در خواندن فایل: <code>{esc(e)}</code>")
+        err_str = str(e)
+        if "too big" in err_str.lower():
+            token = create_restore_token(1800)
+            link_line = (
+                f"\n🔗 لینک مستقیم آپلود (اعتبار ۳۰ دقیقه):\n<code>{esc(PUBLIC_BASE_URL)}/restore?token={esc(token)}</code>"
+                if PUBLIC_BASE_URL
+                else f"\n🔑 مسیر صفحه آپلود روی دامنه سرور شما:\n<code>/restore?token={esc(token)}</code>"
+            )
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ <b>حجم فایل از محدودیت ۲۰ مگابایت تلگرام بیشتر است!</b>\n\n"
+                "دو راه ساده برای بازیابی این فایل دارید:\n"
+                "1️⃣ فایل <code>.json</code> را به <code>.zip</code> فشرده کنید (حجمش حدود ۱۰ برابر کمتر می‌شود) و همینجا بفرستید.\n"
+                "2️⃣ یا از طریق صفحه وب زیر فایل را مستقیم و بدون محدودیت حجم آپلود کنید:"
+                f"{link_line}",
+                reply_markup=kb_backup_menu(get_backup_config()),
+            )
+        else:
+            await safe_reply_html(update.effective_message, f"❌ خطا در خواندن فایل: <code>{esc(err_str)}</code>")
         return
 
     if state in ("proxy_set", "proxy_add"):
@@ -2965,6 +3082,27 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "💡 <i>فراموش نکنید ابتدا ربات را در کانال ادمین کنید.</i>",
             reply_markup=kb_cancel_input(),
         )
+        return
+
+    if data_cb == "tapsi_restore_web_link":
+        await query.answer()
+        token = create_restore_token(1800)
+        if PUBLIC_BASE_URL:
+            url = f"{PUBLIC_BASE_URL}/restore?token={token}"
+            txt = (
+                "🌐 <b>لینک امن آپلود فایل بکاپ حجیم (+20MB)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"🔗 <a href=\"{esc(url)}\">باز کردن صفحه آپلود بکاپ</a>\n"
+                f"<code>{esc(url)}</code>\n\n"
+                "⏱ اعتبار: <b>۳۰ دقیقه</b> | فرمت: <code>.json / .zip / .gz</code>"
+            )
+        else:
+            txt = (
+                "🌐 <b>توکن امن آپلود فایل حجیم ساخته شد:</b>\n\n"
+                f"<code>/restore?token={esc(token)}</code>\n\n"
+                "💡 آدرس سرویس Render/Railway خود را ابتدای مسیر بالا بگذارید و در مرورگر باز کنید."
+            )
+        await safe_edit_html(query, txt, reply_markup=kb_backup_menu(get_backup_config()))
         return
 
     if data_cb == "tapsi_restore_prompt":
@@ -3462,6 +3600,7 @@ async def lifespan(app_instance: FastAPI):
             tg_application.add_handler(CommandHandler("logs", logs_cmd))
             tg_application.add_handler(CommandHandler("backup", backup_now_cmd))
             tg_application.add_handler(CommandHandler("set_backup_channel", set_backup_channel_cmd))
+            tg_application.add_handler(CommandHandler("restore_link", restore_link_cmd))
             tg_application.add_handler(CallbackQueryHandler(tapsi_callbacks, pattern="^tapsi_"))
             tg_application.add_handler(MessageHandler(filters.Document.ALL, handle_document_input))
             tg_application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
@@ -3671,6 +3810,103 @@ async def get_tapsi_license(license_key: str):
         raise HTTPException(status_code=404, detail="License not found")
 
     return JSONResponse(content={"success": True, "data": json.loads(raw)})
+
+
+@app.get("/restore", response_class=HTMLResponse)
+async def restore_backup_page(token: str = ""):
+    exp = RESTORE_TOKENS.get(token)
+    if not exp or exp < time.time():
+        return HTMLResponse(
+            "<html dir='rtl'><body style='font-family:tahoma,sans-serif;background:#111;color:#f55;padding:40px;text-align:center'>"
+            "<h2>⛔ لینک نامعتبر یا منقضی شده است</h2>"
+            "<p style='color:#ccc'>در ربات تلگرام دستور <code>/restore_link</code> را بزنید تا لینک جدید ساخته شود.</p>"
+            "</body></html>",
+            status_code=403,
+        )
+    html_page = f"""<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>بازیابی بکاپ دیتابیس تپسی</title>
+<style>
+  body{{font-family:tahoma,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
+  .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;max-width:480px;width:100%;box-shadow:0 10px 30px rgba(0,0,0,.4)}}
+  h2{{margin:0 0 12px;color:#38bdf8;font-size:20px}}
+  p{{color:#94a3b8;font-size:14px;line-height:1.7}}
+  input[type=file]{{width:100%;padding:12px;background:#0f172a;border:1px dashed #475569;border-radius:10px;color:#e2e8f0;margin:14px 0;box-sizing:border-box}}
+  button{{width:100%;padding:13px;background:#0284c7;color:#fff;border:none;border-radius:10px;font-size:15px;font-weight:bold;cursor:pointer}}
+  button:disabled{{background:#475569;cursor:not-allowed}}
+  #status{{margin-top:16px;padding:12px;border-radius:10px;background:#0f172a;font-size:13px;line-height:1.8;white-space:pre-wrap;display:none}}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>📦 بازیابی بکاپ دیتابیس تپسی</h2>
+  <p>فایل بکاپ <b>.json</b>، <b>.zip</b> یا <b>.gz</b> خود را انتخاب کنید (بدون محدودیت حجم ۲۰ مگابایت تلگرام):</p>
+  <input id="fileInput" type="file" accept=".json,.zip,.gz">
+  <button id="uploadBtn" onclick="uploadBackup()">🚀 شروع آپلود و بازیابی</button>
+  <div id="status"></div>
+</div>
+<script>
+async function uploadBackup() {{
+  const inp = document.getElementById('fileInput');
+  const btn = document.getElementById('uploadBtn');
+  const st = document.getElementById('status');
+  if (!inp.files || !inp.files.length) {{ alert('لطفاً یک فایل انتخاب کنید.'); return; }}
+  const file = inp.files[0];
+  btn.disabled = true;
+  st.style.display = 'block';
+  st.style.color = '#fbbf24';
+  st.textContent = '⏳ در حال آپلود فایل (' + (file.size/1024/1024).toFixed(2) + ' MB) و وارد کردن به دیتابیس ردیس... لطفاً صفحه را نبندید.';
+  try {{
+    const res = await fetch('/api/tapsi/restore-upload?token={esc(token)}&filename=' + encodeURIComponent(file.name), {{
+      method: 'POST',
+      body: file
+    }});
+    const data = await res.json();
+    if (res.ok && data.success) {{
+      st.style.color = '#4ade80';
+      st.textContent = '✅ بازیابی با موفقیت انجام شد!\n'
+        + '📥 کلیدهای واردشده: ' + data.restored + '\n'
+        + '⏭ موارد ردشده: ' + data.skipped + '\n'
+        + '🗄 مجموع لایسنس‌های فعلی دیتابیس: ' + data.total_licenses;
+    }} else {{
+      st.style.color = '#f87171';
+      st.textContent = '❌ خطا: ' + (data.detail || JSON.stringify(data));
+    }}
+  }} catch (e) {{
+    st.style.color = '#f87171';
+    st.textContent = '❌ خطای ارتباط با سرور: ' + e.message;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+</script>
+</body></html>"""
+    return HTMLResponse(html_page)
+
+
+@app.post("/api/tapsi/restore-upload")
+async def api_restore_upload(request: Request, token: str = "", filename: str = "backup.json"):
+    exp = RESTORE_TOKENS.get(token)
+    if not exp or exp < time.time():
+        raise HTTPException(status_code=403, detail="لینک نامعتبر یا منقضی شده است.")
+    raw_bytes = await request.body()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="فایل خالی است.")
+    try:
+        raw_text = await asyncio.to_thread(extract_json_text_from_bytes, raw_bytes, filename)
+        res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
+        total_lics = await asyncio.to_thread(lambda: len(fetch_all_tapsi_records()))
+        return JSONResponse(content={
+            "success": True,
+            "mode": res["mode"],
+            "restored": res["restored"],
+            "skipped": res["skipped"],
+            "total_licenses": total_lics,
+        })
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/health")
