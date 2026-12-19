@@ -62,7 +62,14 @@ DEFAULT_ENV_PROXY = (os.getenv("TAPSI_PROXY") or os.getenv("PROXY_URL") or "").s
 REDIS_PREFIX = "tapsi:license:"
 PARTNER_PREFIX = "tapsi:partner:"
 PROXY_CONFIG_KEY = "tapsi:settings:proxy"
+BACKUP_CONFIG_KEY = "tapsi:settings:backup"
 LAST_BATCH_PREFIX = "tapsi:last_batch:"
+
+BACKUP_CHANNEL_ID = (os.getenv("BACKUP_CHANNEL_ID") or "").strip()
+try:
+    BACKUP_INTERVAL_HOURS = max(1.0, float(os.getenv("BACKUP_INTERVAL_HOURS") or 6))
+except ValueError:
+    BACKUP_INTERVAL_HOURS = 6.0
 
 # --- اندپوینت رسمی مرکز تخفیف وب‌اپلیکیشن تپسی ---
 TAPSI_DISCOUNTS_URL = "https://api.tapsi.cab/api/v3/superApp/discountCenter/getDiscounts"
@@ -1494,6 +1501,267 @@ def load_last_batch_records(user_id: int):
         return [], []
 
 
+# ======================== بکاپ خودکار کانال و بازیابی دیتابیس (JSON) ========================
+def normalize_chat_id(raw_val):
+    val = str(raw_val or "").strip()
+    if not val:
+        return ""
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+    if val.startswith("@"):
+        return val
+    return val
+
+
+def get_backup_config() -> dict:
+    default_cfg = {
+        "channel_id": BACKUP_CHANNEL_ID,
+        "interval_hours": BACKUP_INTERVAL_HOURS,
+        "enabled": bool(BACKUP_CHANNEL_ID),
+        "last_backup_ts": 0.0,
+        "last_backup_at": "-",
+    }
+    db = get_redis()
+    if not db:
+        return default_cfg
+    try:
+        raw = db.get(BACKUP_CONFIG_KEY)
+        if not raw:
+            return default_cfg
+        saved = json.loads(raw)
+        if isinstance(saved, dict):
+            merged = dict(default_cfg)
+            merged.update(saved)
+            if not merged.get("channel_id") and BACKUP_CHANNEL_ID:
+                merged["channel_id"] = BACKUP_CHANNEL_ID
+            try:
+                merged["interval_hours"] = max(1.0, float(merged.get("interval_hours") or 6))
+            except Exception:
+                merged["interval_hours"] = 6.0
+            return merged
+    except Exception as e:
+        logger.error(f"Error loading backup config: {e}")
+    return default_cfg
+
+
+def save_backup_config(cfg: dict):
+    db = get_redis()
+    if not db:
+        return
+    try:
+        db.set(BACKUP_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    except Exception as e:
+        logger.error(f"Error saving backup config: {e}")
+
+
+def export_redis_backup_dict() -> dict:
+    """استخراج کل دیتابیس ردیس با ساختار استاندارد {key: {'ttl': int, 'data': str}}."""
+    db = get_redis()
+    if not db:
+        return {}
+    backup_data = {}
+    for key in db.scan_iter("*"):
+        try:
+            if db.type(key) != "string":
+                continue
+            val = db.get(key)
+            if val is None:
+                continue
+            ttl = db.ttl(key)
+            backup_data[key] = {
+                "ttl": ttl if isinstance(ttl, int) and ttl > 0 else 0,
+                "data": val,
+            }
+        except Exception as e:
+            logger.warning(f"Skip key {key} during backup export: {e}")
+    return backup_data
+
+
+def restore_redis_backup_from_json(raw_text: str) -> dict:
+    """بازیابی بکاپ JSON به ردیس (پشتیبانی از فرمت دامپ ردیس و فرمت لیست لایسنس‌ها)."""
+    db = get_redis()
+    if not db:
+        raise RuntimeError("دیتابیس ردیس متصل نیست.")
+
+    parsed = json.loads(raw_text)
+    restored = 0
+    skipped = 0
+    mode = "unknown"
+
+    if isinstance(parsed, dict):
+        mode = "redis_dump"
+        pipe = db.pipeline()
+        pending = 0
+        for key, item in parsed.items():
+            if not key or not isinstance(key, str):
+                skipped += 1
+                continue
+            ttl = 0
+            if isinstance(item, dict) and "data" in item:
+                data_val = item.get("data")
+                try:
+                    ttl = int(item.get("ttl") or 0)
+                except Exception:
+                    ttl = 0
+            else:
+                data_val = item
+
+            if data_val is None:
+                skipped += 1
+                continue
+
+            val_str = data_val if isinstance(data_val, str) else json.dumps(data_val, ensure_ascii=False)
+            if ttl > 0:
+                pipe.setex(key, ttl, val_str)
+            else:
+                pipe.set(key, val_str)
+            restored += 1
+            pending += 1
+            if pending >= 400:
+                pipe.execute()
+                pipe = db.pipeline()
+                pending = 0
+        if pending > 0:
+            pipe.execute()
+
+    elif isinstance(parsed, list):
+        mode = "license_list"
+        pipe = db.pipeline()
+        pending = 0
+        for item in parsed:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            lic = item.get("license_key")
+            if not lic:
+                skipped += 1
+                continue
+            rk = f"{REDIS_PREFIX}{normalize_license_key(str(lic))}"
+            pipe.set(rk, json.dumps(item, ensure_ascii=False))
+            restored += 1
+            pending += 1
+            if pending >= 400:
+                pipe.execute()
+                pipe = db.pipeline()
+                pending = 0
+        if pending > 0:
+            pipe.execute()
+    else:
+        raise ValueError("ساختار فایل JSON نامعتبر است (باید Object یا List باشد).")
+
+    return {"mode": mode, "restored": restored, "skipped": skipped}
+
+
+async def send_redis_backup_to_chat(bot: Bot, target_chat_id, reason: str = "بکاپ خودکار") -> tuple:
+    """ساخت و ارسال فایل بکاپ کامل ردیس به کانال یا چت مشخص‌شده."""
+    db = get_redis()
+    if not db:
+        return False, "دیتابیس ردیس متصل نیست."
+
+    chat_id = normalize_chat_id(target_chat_id)
+    if not chat_id:
+        return False, "آیدی کانال بکاپ تنظیم نشده است."
+
+    backup_dict = await asyncio.to_thread(export_redis_backup_dict)
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    file_tag = now_dt.strftime("%Y%m%d_%H%M%S")
+
+    lic_count = sum(1 for k in backup_dict if k.startswith(REDIS_PREFIX))
+    partner_count = sum(1 for k in backup_dict if k.startswith(PARTNER_PREFIX))
+
+    payload = json.dumps(backup_dict, ensure_ascii=False, indent=2).encode("utf-8")
+    doc = io.BytesIO(payload)
+    doc.name = f"tapsi_redis_backup_{file_tag}.json"
+
+    caption = (
+        "📦 <b>بکاپ کامل دیتابیس تپسی (Redis)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📌 نوع: <b>{esc(reason)}</b>\n"
+        f"🔑 کل کلیدها: <code>{len(backup_dict)}</code>\n"
+        f"🚕 لایسنس‌ها: <code>{lic_count}</code> | 👥 همکاران: <code>{partner_count}</code>\n"
+        f"🕒 زمان: <code>{esc(now_str)}</code>\n\n"
+        "💡 <i>برای بازیابی، کافیست همین فایل JSON را مستقیماً برای ربات ارسال کنید.</i>"
+    )
+
+    try:
+        await bot.send_document(chat_id=chat_id, document=doc, caption=caption, parse_mode="HTML")
+        return True, f"بکاپ ({len(backup_dict)} کلید) با موفقیت ارسال شد."
+    except Exception as e:
+        logger.error(f"❌ خطا در ارسال بکاپ به {chat_id}: {e}")
+        return False, str(e)
+
+
+async def auto_backup_loop():
+    """حلقه پس‌زمینه ارسال خودکار بکاپ دیتابیس به کانال هر N ساعت (پیش‌فرض ۶ ساعت)."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            cfg = get_backup_config()
+            if cfg.get("enabled") and cfg.get("channel_id") and tg_application:
+                interval_sec = max(3600.0, float(cfg.get("interval_hours") or 6) * 3600.0)
+                last_ts = float(cfg.get("last_backup_ts") or 0.0)
+                now_ts = time.time()
+                if now_ts - last_ts >= interval_sec:
+                    ok, msg = await send_redis_backup_to_chat(
+                        tg_application.bot,
+                        cfg["channel_id"],
+                        reason=f"بکاپ خودکار هر {int(cfg.get('interval_hours', 6))} ساعت",
+                    )
+                    if ok:
+                        cfg["last_backup_ts"] = time.time()
+                        cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        save_backup_config(cfg)
+                        logger.info(f"✅ بکاپ خودکار به کانال {cfg['channel_id']} ارسال شد.")
+                    else:
+                        logger.error(f"❌ خطا در بکاپ خودکار کانال: {msg}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"❌ خطا در حلقه بکاپ خودکار: {e}")
+        await asyncio.sleep(60)
+
+
+def get_backup_menu_text(cfg: dict) -> str:
+    status = "🟢 فعال" if cfg.get("enabled") else "⚪️ خاموش"
+    ch = cfg.get("channel_id") or "تنظیم نشده"
+    hrs = int(cfg.get("interval_hours") or 6)
+    last_at = cfg.get("last_backup_at") or "-"
+    return (
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "📡 <b>تنظیمات بکاپ خودکار کانال و بازیابی</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔄 وضعیت بکاپ خودکار: <b>{status}</b>\n"
+        f"📢 کانال مقصد: <code>{esc(ch)}</code>\n"
+        f"⏱ بازه زمانی: هر <code>{hrs}</code> ساعت\n"
+        f"🕒 آخرین بکاپ موفق: <code>{esc(last_at)}</code>\n\n"
+        "📌 <b>نکات مهم:</b>\n"
+        "• ربات را در کانال مورد نظر <b>ادمین</b> کنید (با دسترسی ارسال پیام).\n"
+        "• می‌توانید آیدی کانال را در متغیر <code>BACKUP_CHANNEL_ID</code> یا از دکمه زیر ثبت کنید.\n"
+        "• برای بازیابی (Restore)، هر فایل بکاپ <code>.json</code> را مستقیماً در چت ربات بفرستید."
+    )
+
+
+def kb_backup_menu(cfg: dict) -> InlineKeyboardMarkup:
+    toggle_txt = "🔴 خاموش کردن بکاپ خودکار" if cfg.get("enabled") else "🟢 روشن کردن بکاپ خودکار"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(toggle_txt, callback_data="tapsi_backup_toggle")],
+        [
+            InlineKeyboardButton("📤 ارسال بکاپ به کانال الان", callback_data="tapsi_backup_send_now"),
+            InlineKeyboardButton("📦 دانلود بکاپ کامل ردیس", callback_data="tapsi_backup_download_redis"),
+        ],
+        [
+            InlineKeyboardButton("📢 تنظیم آیدی کانال", callback_data="tapsi_backup_set_channel_prompt"),
+            InlineKeyboardButton("📥 بازیابی فایل بکاپ (JSON)", callback_data="tapsi_restore_prompt"),
+        ],
+        [
+            InlineKeyboardButton("⏱ -1 ساعت", callback_data="tapsi_backup_interval_down"),
+            InlineKeyboardButton("⏱ +1 ساعت", callback_data="tapsi_backup_interval_up"),
+        ],
+        [InlineKeyboardButton("🔙 بازگشت به دیتابیس", callback_data="tapsi_menu_database")],
+    ])
+
+
 # ======================== کیبوردهای مرتب و دسته‌بندی‌شده ربات ========================
 def kb_tapsi_admin() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -1568,7 +1836,11 @@ def kb_database_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📊 اکسل (CSV)", callback_data="tapsi_export_csv"),
         ],
         [
-            InlineKeyboardButton("📦 بکاپ کامل (JSON)", callback_data="tapsi_export_json"),
+            InlineKeyboardButton("📦 بکاپ کامل ردیس (JSON)", callback_data="tapsi_backup_download_redis"),
+            InlineKeyboardButton("📥 بازیابی بکاپ (JSON)", callback_data="tapsi_restore_prompt"),
+        ],
+        [
+            InlineKeyboardButton("📡 بکاپ خودکار کانال", callback_data="tapsi_backup_menu"),
             InlineKeyboardButton("🗑 پاک‌سازی دیتابیس", callback_data="tapsi_clear_confirm"),
         ],
         [
@@ -2380,6 +2652,53 @@ async def delete_tapsi_license(update: Update, context: ContextTypes.DEFAULT_TYP
         await safe_reply_html(update.effective_message, f"⚠️ لایسنس <code>{esc(target)}</code> در دیتابیس یافت نشد.")
 
 
+async def backup_now_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ارسال دستی بکاپ کامل ردیس به کانال تنظیم‌شده و چت فعلی: /backup"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    cfg = get_backup_config()
+    target_ch = cfg.get("channel_id")
+    if target_ch:
+        await safe_reply_html(update.effective_message, "⏳ در حال ارسال بکاپ کامل دیتابیس به کانال...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, target_ch, reason="بکاپ دستی (/backup)")
+        if ok:
+            cfg["last_backup_ts"] = time.time()
+            cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            save_backup_config(cfg)
+            await safe_reply_html(update.effective_message, f"✅ {esc(msg)}\n📢 کانال: <code>{esc(target_ch)}</code>")
+        else:
+            await safe_reply_html(update.effective_message, f"❌ خطا در ارسال بکاپ به کانال:\n<code>{esc(msg)}</code>")
+    else:
+        await safe_reply_html(update.effective_message, "⏳ کانال بکاپ تنظیم نشده است؛ فایل بکاپ کامل در همین چت ارسال می‌شود...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, update.effective_chat.id, reason="بکاپ دستی (/backup)")
+        if not ok:
+            await safe_reply_html(update.effective_message, f"❌ خطا در ساخت بکاپ:\n<code>{esc(msg)}</code>")
+
+
+async def set_backup_channel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تنظیم آیدی کانال بکاپ خودکار: /set_backup_channel -1001234567890"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای تنظیم کانال بکاپ:</b>\n"
+            "<code>/set_backup_channel -1001234567890</code>\n"
+            "یا <code>/set_backup_channel @channel_username</code>",
+        )
+        return
+    ch_id = context.args[0].strip()
+    cfg = get_backup_config()
+    cfg["channel_id"] = ch_id
+    cfg["enabled"] = True
+    save_backup_config(cfg)
+    await safe_reply_html(
+        update.effective_message,
+        f"✅ کانال بکاپ خودکار روی <code>{esc(ch_id)}</code> تنظیم و فعال شد (هر <code>{int(cfg.get('interval_hours', 6))}</code> ساعت).",
+        reply_markup=kb_backup_menu(cfg),
+    )
+
+
 # ======================== هندلرهای دریافت متن و فایل (لیست لایسنس یا لیست پروکسی) ========================
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
@@ -2423,6 +2742,26 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if state == "batch_discounts":
         await execute_batch_check(update.effective_message, update.effective_user.id, text)
+        return
+
+    if state == "backup_set_channel":
+        ch_raw = text.strip().split()[0] if text.strip() else ""
+        if not ch_raw:
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ آیدی کانال نامعتبر است.",
+                reply_markup=kb_backup_menu(get_backup_config()),
+            )
+            return
+        cfg = get_backup_config()
+        cfg["channel_id"] = ch_raw
+        cfg["enabled"] = True
+        save_backup_config(cfg)
+        await safe_reply_html(
+            update.effective_message,
+            f"✅ کانال بکاپ خودکار روی <code>{esc(ch_raw)}</code> ذخیره و فعال شد.",
+            reply_markup=kb_backup_menu(cfg),
+        )
 
 
 async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2435,7 +2774,9 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
     state = context.user_data.get("awaiting_input")
     if not state:
         fname = (doc.file_name or "").lower()
-        if "proxy" in fname or "proxies" in fname:
+        if fname.endswith(".json"):
+            state = "restore_backup"
+        elif "proxy" in fname or "proxies" in fname:
             state = "proxy_set"
         elif fname.endswith(".txt") or fname.endswith(".csv"):
             state = "batch_discounts"
@@ -2484,6 +2825,41 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
 
     if state == "batch_discounts":
         await execute_batch_check(update.effective_message, update.effective_user.id, raw_text)
+        return
+
+    if state == "restore_backup":
+        status_msg = await safe_reply_html(
+            update.effective_message,
+            "⏳ <b>در حال بررسی و بازیابی فایل بکاپ به دیتابیس ردیس...</b>",
+        )
+        try:
+            res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
+            total_lics = len(fetch_all_tapsi_records())
+            total_partners = len(fetch_all_partners())
+            mode_fa = "بکاپ کامل ردیس (Key/TTL/Data)" if res["mode"] == "redis_dump" else "لیست لایسنس‌ها"
+            report = (
+                "✅ <b>بازیابی دیتابیس با موفقیت انجام شد!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📄 فایل: <code>{esc(doc.file_name or 'backup.json')}</code>\n"
+                f"🧩 فرمت شناسایی‌شده: <b>{mode_fa}</b>\n"
+                f"📥 کلیدهای واردشده: <code>{res['restored']}</code>\n"
+                f"⏭ موارد ردشده: <code>{res['skipped']}</code>\n"
+                f"🗄 مجموع لایسنس‌های فعلی دیتابیس: <code>{total_lics}</code>\n"
+                f"👥 مجموع همکاران فعلی: <code>{total_partners}</code>"
+            )
+            await status_msg.edit_text(report, parse_mode="HTML", reply_markup=kb_database_menu())
+        except json.JSONDecodeError:
+            await status_msg.edit_text(
+                "❌ فایل ارسالی ساختار <code>JSON</code> معتبری ندارد.",
+                parse_mode="HTML",
+                reply_markup=kb_database_menu(),
+            )
+        except Exception as e:
+            await status_msg.edit_text(
+                f"❌ خطا در بازیابی بکاپ:\n<code>{esc(e)}</code>",
+                parse_mode="HTML",
+                reply_markup=kb_database_menu(),
+            )
 
 
 # ======================== کال‌بک‌های منوی شیشه‌ای ========================
@@ -2550,6 +2926,80 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data_cb == "tapsi_view_logs":
         await query.answer()
         await safe_edit_html(query, get_request_logs_html(), reply_markup=kb_back_to_main())
+        return
+
+    # --- بکاپ خودکار کانال و بازیابی دیتابیس ---
+    if data_cb == "tapsi_backup_menu":
+        await query.answer()
+        cfg = get_backup_config()
+        await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
+        return
+
+    if data_cb == "tapsi_backup_toggle":
+        cfg = get_backup_config()
+        if not cfg.get("channel_id") and not cfg.get("enabled"):
+            await query.answer("⚠️ ابتدا آیدی کانال بکاپ را تنظیم کنید.", show_alert=True)
+            return
+        cfg["enabled"] = not cfg.get("enabled", False)
+        save_backup_config(cfg)
+        await query.answer("✅ وضعیت بکاپ خودکار تغییر کرد")
+        await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
+        return
+
+    if data_cb in ("tapsi_backup_interval_up", "tapsi_backup_interval_down"):
+        cfg = get_backup_config()
+        delta = 1 if data_cb.endswith("up") else -1
+        cfg["interval_hours"] = max(1, min(48, int(cfg.get("interval_hours") or 6) + delta))
+        save_backup_config(cfg)
+        await query.answer(f"⏱ بازه بکاپ: هر {cfg['interval_hours']} ساعت")
+        await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
+        return
+
+    if data_cb == "tapsi_backup_set_channel_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "backup_set_channel"
+        await safe_edit_html(
+            query,
+            "📢 <b>تنظیم کانال بکاپ خودکار</b>\n\n"
+            "آیدی عددی کانال (مثلاً <code>-1001234567890</code>) یا یوزرنیم کانال (مثلاً <code>@my_backup_ch</code>) را ارسال کنید:\n\n"
+            "💡 <i>فراموش نکنید ابتدا ربات را در کانال ادمین کنید.</i>",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb == "tapsi_restore_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "restore_backup"
+        await safe_edit_html(
+            query,
+            "📥 <b>بازیابی بکاپ دیتابیس (JSON)</b>\n\n"
+            "فایل بکاپ <code>.json</code> خود را همینجا ارسال کنید تا تمام کلیدها و نشست‌ها به‌صورت خودکار وارد دیتابیس ردیس شوند.\n"
+            "<i>(پشتیبانی از هر دو فرمت بکاپ ردیس و بکاپ لیست لایسنس‌ها)</i>",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb == "tapsi_backup_send_now":
+        cfg = get_backup_config()
+        if not cfg.get("channel_id"):
+            await query.answer("⚠️ ابتدا آیدی کانال بکاپ را تنظیم کنید.", show_alert=True)
+            return
+        await query.answer("⏳ در حال ارسال بکاپ به کانال...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, cfg["channel_id"], reason="بکاپ دستی از پنل")
+        if ok:
+            cfg["last_backup_ts"] = time.time()
+            cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            save_backup_config(cfg)
+            await safe_reply_html(query.message, f"✅ {esc(msg)}\n📢 کانال: <code>{esc(cfg['channel_id'])}</code>")
+        else:
+            await safe_reply_html(query.message, f"❌ خطا در ارسال بکاپ به کانال:\n<code>{esc(msg)}</code>")
+        return
+
+    if data_cb == "tapsi_backup_download_redis":
+        await query.answer("⏳ در حال ساخت بکاپ کامل ردیس...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, query.message.chat_id, reason="دانلود مستقیم بکاپ")
+        if not ok:
+            await safe_reply_html(query.message, f"❌ خطا در ساخت بکاپ:\n<code>{esc(msg)}</code>")
         return
 
     # --- منو و تنظیمات پروکسی ---
@@ -2951,7 +3401,11 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• حذف کد همکار: <code>/del_user SUB-XXXXXX</code>\n\n"
             "🔍 <b>مدیریت لایسنس‌ها:</b>\n"
             "• جستجو: <code>/get TAPSI-XXXX-XXXX</code> یا <code>/get 0912...</code>\n"
-            "• حذف لایسنس: <code>/delete TAPSI-XXXX-XXXX</code>"
+            "• حذف لایسنس: <code>/delete TAPSI-XXXX-XXXX</code>\n\n"
+            "📦 <b>بکاپ و بازیابی دیتابیس:</b>\n"
+            "• ارسال بکاپ دستی: <code>/backup</code>\n"
+            "• تنظیم کانال بکاپ: <code>/set_backup_channel -100...</code>\n"
+            "• بازیابی دیتابیس: ارسال مستقیم فایل <code>.json</code> به ربات"
         )
         await safe_edit_html(query, help_text, reply_markup=kb_back_to_main())
 
@@ -3006,6 +3460,8 @@ async def lifespan(app_instance: FastAPI):
             tg_application.add_handler(CommandHandler("proxy_off", proxy_off_cmd))
             tg_application.add_handler(CommandHandler("test_proxy", test_proxy_cmd))
             tg_application.add_handler(CommandHandler("logs", logs_cmd))
+            tg_application.add_handler(CommandHandler("backup", backup_now_cmd))
+            tg_application.add_handler(CommandHandler("set_backup_channel", set_backup_channel_cmd))
             tg_application.add_handler(CallbackQueryHandler(tapsi_callbacks, pattern="^tapsi_"))
             tg_application.add_handler(MessageHandler(filters.Document.ALL, handle_document_input))
             tg_application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
@@ -3014,7 +3470,8 @@ async def lifespan(app_instance: FastAPI):
             await tg_application.bot.delete_webhook(drop_pending_updates=True)
             await tg_application.start()
             await tg_application.updater.start_polling(drop_pending_updates=True)
-            logger.info("🤖 ربات مدیریت تپسی، سهمیه‌بندی و چکر تخفیف با موفقیت استارت شد!")
+            tg_application.bot_data["backup_task"] = asyncio.create_task(auto_backup_loop())
+            logger.info("🤖 ربات مدیریت تپسی، سهمیه‌بندی، چکر تخفیف و بکاپ خودکار با موفقیت استارت شد!")
         except Exception as e:
             logger.error(f"❌ خطا در استارت ربات تلگرام تپسی: {e}")
     else:
@@ -3023,6 +3480,9 @@ async def lifespan(app_instance: FastAPI):
     yield
 
     if tg_application:
+        bt = tg_application.bot_data.get("backup_task")
+        if bt and not bt.done():
+            bt.cancel()
         try:
             await tg_application.updater.stop()
             await tg_application.stop()
